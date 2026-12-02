@@ -47,6 +47,10 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const auto [num_token_pull_bytes, num_token_pull_tokens] = mega_moe::get_pull_config(hidden);
     const bool is_direct_pull = deep_jit::get_env<int>("DG_MEGA_MOE_DIRECT_PULL", 0) != 0 and
                                 num_token_pull_bytes == hidden and num_token_pull_tokens == 1 and hidden % 512 == 0;
+    // With few tokens, SM 0 alone counts and publishes the rank's token-topks, so the count exchange skips cross-SM atomics
+    const bool is_compact_count = deep_jit::get_env<int>("DG_MEGA_MOE_COMPACT_COUNT", 0) != 0;
+    // Each CTA lets the next PDL kernel launch after its grid sync, so that kernel's launch and prologue run under the combine
+    const bool is_early_launch_dependents = deep_jit::get_env<int>("DG_MEGA_MOE_EARLY_LAUNCH_DEPENDENTS", 0) != 0;
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
@@ -211,6 +215,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {},
         {}, {},
+        {}, {},
         {}, {}
     >);
 }};
@@ -233,7 +238,9 @@ static void __instantiate_kernel() {{
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16",
         is_tiled_weights,
-        is_direct_pull));
+        is_direct_pull,
+        is_compact_count,
+        is_early_launch_dependents));
 
     // Launch
     jit->launch(

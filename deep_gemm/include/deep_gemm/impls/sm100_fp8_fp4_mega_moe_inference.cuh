@@ -39,6 +39,8 @@ template <
     typename weight_dtype_t, typename output_dtype_t,
     bool kIsTiledWeights,
     bool kIsDirectPull,
+    bool kIsCompactCount,
+    bool kIsEarlyLaunchDependents,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -380,39 +382,90 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             }
         };
 
-        // Count experts' tokens
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-           atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
-        });
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        // A compact count lets SM 0 read every token-topk of the rank into registers, count them in shared memory and
+        // publish the totals itself: no SM runs cross-SM atomics, and the owners' count wait no longer waits for the
+        // slowest of all SMs
+        constexpr uint32_t kNumCompactEntriesPerThread = 16;
+        const uint32_t num_token_topks = num_tokens * kNumTopk;
+        if (kIsCompactCount and num_token_topks <= kNumDispatchThreads * kNumCompactEntriesPerThread) {
+            if (sm_idx == 0) {
+                const auto topk_idx_ptr = buffer.input_topk_idx_buffer.get_base_ptr<int64_t>();
+                int expert_indices[kNumCompactEntriesPerThread];
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumCompactEntriesPerThread; ++ i) {
+                    const uint32_t token_topk_idx = i * kNumDispatchThreads + thread_idx;
+                    expert_indices[i] = token_topk_idx < num_token_topks ? static_cast<int>(topk_idx_ptr[token_topk_idx]) : -1;
+                }
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumCompactEntriesPerThread; ++ i) {
+                    if (expert_indices[i] >= 0)
+                        atomicAdd_block(shared_storage.expert_token_count + expert_indices[i], 1);
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // Get SM offsets; the last SM publishes the expert's total count to its owner rank
-        #pragma unroll
-        for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
-            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[expert_idx]);
-            const auto old_status = ptx::atomic_add(workspace.get_expert_send_count_ptr(expert_idx), send_value);
-            shared_storage.expert_token_count[expert_idx] = static_cast<uint32_t>(old_status);
-            if (static_cast<uint32_t>(old_status >> 32) == kNumSMs - 1) {
-                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank, dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
-                const auto expert_status = (1ull << 32) | static_cast<uint32_t>(old_status + send_value);
-                ptx::st_relaxed_sys(
-                    sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
-                    expert_status);
-                ptx::red_add_relaxed_sys(
-                    sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
-                    expert_status);
+                // Publish every expert's total, then restart its counter as the slot allocator of the source indices
+                #pragma unroll
+                for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
+                    const auto dst_rank_idx = expert_idx / kNumExpertsPerRank, dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
+                    const auto expert_status = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[expert_idx]);
+                    ptx::st_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                    ptx::red_add_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                    shared_storage.expert_token_count[expert_idx] = 0;
+                }
+                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+
+                // Write source indices
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumCompactEntriesPerThread; ++ i) {
+                    const int expert_idx = expert_indices[i];
+                    if (expert_idx >= 0) {
+                        const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                        const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                        const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                            expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                        ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), i * kNumDispatchThreads + thread_idx + 1);
+                    }
+                }
             }
-        }
-        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        } else {
+            // Count experts' tokens
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+               atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+            });
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-        // Write source indices (~2 us with 512 tokens)
-        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-            const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
-            const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
-            const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
-                expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
-            ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
-        });
+            // Get SM offsets; the last SM publishes the expert's total count to its owner rank
+            #pragma unroll
+            for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchThreads) {
+                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(shared_storage.expert_token_count[expert_idx]);
+                const auto old_status = ptx::atomic_add(workspace.get_expert_send_count_ptr(expert_idx), send_value);
+                shared_storage.expert_token_count[expert_idx] = static_cast<uint32_t>(old_status);
+                if (static_cast<uint32_t>(old_status >> 32) == kNumSMs - 1) {
+                    const auto dst_rank_idx = expert_idx / kNumExpertsPerRank, dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
+                    const auto expert_status = (1ull << 32) | static_cast<uint32_t>(old_status + send_value);
+                    ptx::st_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                    ptx::red_add_relaxed_sys(
+                        sym_buffer.map(workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx),
+                        expert_status);
+                }
+            }
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+
+            // Write source indices (~2 us with 512 tokens)
+            read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+                const auto dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                const auto dst_slot_idx = atomicAdd_block(shared_storage.expert_token_count + expert_idx, 1);
+                const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
+                    expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
+                ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
+            });
+        }
 
         // Wait for every source rank's token count
         scheduler.fetch_expert_recv_count();
@@ -1506,6 +1559,12 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             workspace, sm_idx, epilogue_thread_idx,
             [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
         );
+
+        // The next PDL kernel waits for this grid's completion before reading its output, so it may launch now
+        if constexpr (kIsEarlyLaunchDependents) {
+            if (epilogue_thread_idx == 0)
+                cudaTriggerProgrammaticLaunchCompletion();
+        }
 
         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
         if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
