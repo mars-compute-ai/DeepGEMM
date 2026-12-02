@@ -80,8 +80,11 @@ static void __instantiate_kernel() {{
 };
 
 static GemmConfig get_lm_head_config(const GemmDesc& desc) {
-    auto config = get_best_config<SM100ArchSpec>(desc);
+    // NOTES: the generic heuristic may pick a non-swap layout at other N; this kernel is always one swap-AB
+    //        M tile (UMMA N = M rounded to 16) over 128-row weight tiles, two CTAs sharing the hidden states
+    GemmConfig config;
     auto& layout = config.layout;
+    layout = Layout{.swap_ab = 1, .block_m = align(desc.m, 16), .block_n = 128, .block_k = 64, .cluster_m = 1, .cluster_n = 2};
     if (const int block_m = deep_jit::get_env<int>("DG_LM_HEAD_BLOCK_M"); block_m > 0)
         layout.block_m = block_m;
     if (const int cluster = deep_jit::get_env<int>("DG_LM_HEAD_CLUSTER"); cluster > 0)
@@ -115,7 +118,7 @@ static void lm_head_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, cons
     const int m = static_cast<int>(a.size(0)), k = static_cast<int>(a.size(1));
     const int n = static_cast<int>(b.size(0));
     DG_HOST_ASSERT(b.size(1) == k and d.size(0) == m and d.size(1) == n);
-    DG_HOST_ASSERT(m <= kLMHeadMaxM and n % 128 == 0 and k % 64 == 0);
+    DG_HOST_ASSERT(m <= kLMHeadMaxM and n % 256 == 0 and k % 64 == 0);
     if (m == 0)
         return;
 
