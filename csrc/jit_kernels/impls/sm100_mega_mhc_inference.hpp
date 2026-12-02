@@ -56,6 +56,12 @@ static uint32_t get_num_splits(const uint32_t num_m_blocks, const uint32_t hidde
     return math::ceil_div(num_k_blocks, math::ceil_div(num_k_blocks, max_num_splits));
 }
 
+// The fewest partitions the split barriers allow: the Norm task groups of an m-block cover its splits.
+static uint32_t get_min_norm_partitions(const int num_splits) {
+    return math::ceil_div<uint32_t>(num_splits * mhc_layout::kNumWarpsPerWG,
+                                    mhc_layout::BLOCK_M / mhc_layout::kNumTokensPerNormTask);
+}
+
 // Look up the ranges, then fall back to the geometry heuristic.
 static uint32_t get_norm_partitions(const int hidden, const int num_tokens,
                                     const int num_splits, const int num_sms,
@@ -74,6 +80,16 @@ static uint32_t get_norm_partitions(const int hidden, const int num_tokens,
     return cute::max(min_num_partitions, math::ceil_div(
         num_hidden_packs, cute::max(store_fp8 ? 2u : 1u,
             num_token_pairs * num_hidden_packs / num_target_tasks)));
+}
+
+// Token counts in this range take the decode variant when `DG_MEGA_MHC_DECODE` is set:
+// two to five m-blocks, where it was measured faster on B300.
+static constexpr int kMinDecodeVariantTokens = 65;
+static constexpr int kMaxDecodeVariantTokens = 288;
+
+static bool use_decode_variant(const int num_tokens) {
+    return deep_jit::get_env<int>("DG_MEGA_MHC_DECODE") != 0 and
+           num_tokens >= kMinDecodeVariantTokens and num_tokens <= kMaxDecodeVariantTokens;
 }
 
 static const torch::Tensor& get_split_barriers(const torch::TensorOptions& options) {
@@ -126,7 +142,11 @@ static void sm100_mega_mhc(
             static_cast<int>(tensor.stride(0)), swizzle_mode);
     };
 
-    const auto norm_partitions = get_norm_partitions(hidden, num_tokens, num_splits, num_sms, y_fp8.has_value());
+    const bool decode_variant = use_decode_variant(num_tokens);
+    // Decode runs the fewest, longest Norm tasks, each reducing its token pair's split statistics once
+    const auto norm_partitions = decode_variant ?
+        get_min_norm_partitions(num_splits) :
+        get_norm_partitions(hidden, num_tokens, num_splits, num_sms, y_fp8.has_value());
 
     const auto smem_size = static_cast<int>(sizeof(mhc_layout::SharedStorage));
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
@@ -184,6 +204,11 @@ static void sm100_mega_mhc(
         .y_shared_sf_stride_word = y_shared_sf.has_value() ? y_shared_sf->stride(1) : 0,
     };
 
+    if (static bool logged = false; decode_variant and not logged) {
+        printf("DeepGEMM mega_mhc: decode variant on for %d <= T <= %d\n", kMinDecodeVariantTokens, kMaxDecodeVariantTokens);
+        logged = true;
+    }
+
     // Compile
     const auto kernel = jit->compile("sm100_mega_mhc", std::format(R"(
 #include <deep_gemm/impls/sm100_mega_mhc_inference.cuh>
@@ -191,12 +216,13 @@ static void sm100_mega_mhc(
 using namespace deep_gemm::mega_mhc_inference;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&sm100_mega_mhc_impl<
+    auto ptr = reinterpret_cast<void*>(&{}<
         {}, {}, {},
         {}, {}, {}, {}
     >);
 }};
 )",
+        decode_variant ? "sm100_mega_mhc_impl__decode" : "sm100_mega_mhc_impl",
         hidden, num_splits, num_sms,
         store_bf16,
         norm_args.y_fp8 != nullptr,
