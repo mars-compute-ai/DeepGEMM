@@ -29,10 +29,14 @@ static const torch::Tensor& get_v41f_wv_o_proj_ready(const torch::TensorOptions&
 
 // Decode variant bits (see `v41f_wv_o_proj_variant` in the kernel) for `DG_V41F_WV_O_PROJ_DECODE`:
 // 0 keeps the stock kernel, 1 takes the default set, larger values are the bits themselves.
+// Token counts up to 256 (two M blocks) take the variant, where it was measured faster on B300.
 static constexpr int kV41FWVOProjDefaultVariant = 1;
+static constexpr int kMaxDecodeVariantTokens = 256;
 
 static int get_v41f_wv_o_proj_variant(const int& m) {
     const int value = deep_jit::get_env<int>("DG_V41F_WV_O_PROJ_DECODE");
+    if (m > kMaxDecodeVariantTokens)
+        return 0;
     return value == 1 ? kV41FWVOProjDefaultVariant : value;
 }
 
@@ -104,6 +108,10 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
 
     // `DG_V41F_WV_O_PROJ_DECODE` picks the decode variant: the bits of `kVariant`, or its default set when 1
     const int variant = get_v41f_wv_o_proj_variant(m);
+    if (static bool logged = false; variant != 0 and not logged) {
+        printf("DeepGEMM v41f_wv_o_proj: decode variant %d on for T <= %d\n", variant, kMaxDecodeVariantTokens);
+        logged = true;
+    }
     const auto kernel = variant == 0 ? jit->compile("sm100_v41f_wv_o_proj", std::format(R"(
 #include <deep_gemm/experimental/sm100_v41f_wv_o_proj.cuh>
 
