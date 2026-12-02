@@ -98,28 +98,6 @@ static std::tuple<int, int, int> get_sf_block_config(const GemmConfig& config, c
     return {sf_block_m, sf_block_n, config.layout.block_k / 128};
 }
 
-// At decode sizes the stock comparator picks swap-AB for its larger last wave, which re-reads every weight tile
-// once per M block. With `DG_FP8_GEMM_DECODE_LAYOUT` set, an FP8 GEMM with 64 < M <= 256 instead takes the
-// non-swap layout with the 2-CTA pair over M: the pair's two M blocks split each weight tile between them, and
-// block N is the smallest that keeps every CTA in one wave. Each output element still accumulates over K in
-// one MMA chain, so the outputs are bitwise those of the stock layout.
-static std::optional<Layout> get_decode_layout(const GemmDesc& desc, const int& block_k) {
-    if (not deep_jit::get_env<int>("DG_FP8_GEMM_DECODE_LAYOUT", 0))
-        return std::nullopt;
-    if (desc.gemm_type != GemmType::Normal or desc.is_mxf4_mma() or
-        desc.major_a != cute::UMMA::Major::K or desc.major_b != cute::UMMA::Major::K or
-        desc.m <= 64 or desc.m > 256)
-        return std::nullopt;
-
-    // Two M blocks, one per CTA of the pair, and one wave of pairs
-    const int block_m = desc.m <= 128 ? 64 : 128;
-    const int num_pairs = desc.num_sms / 2;
-    const int block_n = align(ceil_div(desc.n, num_pairs), 16);
-    if (block_n < 16 or block_n > 256)
-        return std::nullopt;
-    return Layout{0, block_m, block_n, block_k, 2, 1};
-}
-
 static void sm100_fp8_fp4_gemm_1d1d(const torch::Tensor& a, const torch::Tensor& sfa,
                                     const torch::Tensor& b, const torch::Tensor& sfb,
                                     const std::optional<torch::Tensor>& c,
@@ -141,15 +119,7 @@ static void sm100_fp8_fp4_gemm_1d1d(const torch::Tensor& a, const torch::Tensor&
         .tc_util = runtime->get_tc_util(),
         .compiled_dims = compiled_dims
     };
-    auto config = get_best_config<SM100ArchSpec>(desc);
-    if (const auto layout = get_decode_layout(desc, config.layout.block_k)) {
-        config.layout = *layout;
-        config.storage_config = SM100ArchSpec::get_storage_config(desc, *layout);
-        config.pipeline_config = SM100ArchSpec::get_pipeline_config(desc, *layout, config.storage_config);
-        config.launch_config = SM100ArchSpec::get_launch_config(desc, *layout);
-        if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
-            std::cout << desc << ": decode layout, " << config << std::endl;
-    }
+    const auto config = get_best_config<SM100ArchSpec>(desc);
 
     const auto tensor_map_a = make_tma_a_desc(major_a, a, m, k,
                                               config.storage_config.load_block_m,
