@@ -66,7 +66,15 @@ static void sm100_fp8_fp4_mega_moe_inference(
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(l1_acts_sf.stride(-1))
     );
-    const auto tensor_map_l1_weights = make_tma_weights_3d_desc(l1_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
+    // Tiled routed weights are read one contiguous block per TMA load
+    const bool is_tiled_weights = l1_weights.dim() == 5;
+    DG_HOST_ASSERT(is_tiled_weights == (l2_weights.dim() == 5));
+    const auto make_routed_weights_desc = [&](const torch::Tensor& t) {
+        return is_tiled_weights ?
+            make_tma_tiled_weights_desc(t, config.block_k, config.load_block_n, config.swizzle_weights_mode) :
+            make_tma_weights_3d_desc(t, config.block_k, config.load_block_n, config.swizzle_weights_mode);
+    };
+    const auto tensor_map_l1_weights = make_routed_weights_desc(l1_weights);
     const auto tensor_map_l1_weights_sf = make_tma_sf_desc(
         cute::UMMA::Major::MN, l1_weights_sf,
         intermediate_hidden * 2, hidden,
@@ -98,7 +106,7 @@ static void sm100_fp8_fp4_mega_moe_inference(
         1, 0, 0, false,
         sf_smem_outer_dim, static_cast<int>(l2_acts_sf.stride(-1))
     );
-    const auto tensor_map_l2_weights = make_tma_weights_3d_desc(l2_weights, config.block_k, config.load_block_n, config.swizzle_weights_mode);
+    const auto tensor_map_l2_weights = make_routed_weights_desc(l2_weights);
     const auto tensor_map_l2_weights_sf = make_tma_sf_desc(
         cute::UMMA::Major::MN, l2_weights_sf,
         hidden, intermediate_hidden,
@@ -198,7 +206,8 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {}, {},
-        {}, {}
+        {}, {},
+        {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -218,7 +227,8 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         rms_weights.has_value(),
         to_string(l1_weights.scalar_type()),
-        y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16"));
+        y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16",
+        is_tiled_weights));
 
     // Launch
     jit->launch(

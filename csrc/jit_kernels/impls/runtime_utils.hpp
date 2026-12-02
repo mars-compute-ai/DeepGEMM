@@ -322,6 +322,19 @@ static CUtensorMap make_tma_weights_3d_desc(const torch::Tensor& t, const int& b
                             swizzle_mode);
 }
 
+// Accepts tiled `(B, N / BN, K / BK, BN, BK)` weights, and returns 4D TMA descriptor `(B * N / BN, K / BK, BN, BK)`
+static CUtensorMap make_tma_tiled_weights_desc(const torch::Tensor& t, const int& block_k, const int& load_block_n, const int& swizzle_mode) {
+    DG_HOST_ASSERT(t.dim() == 5 and t.is_contiguous());
+    const auto tile_k = static_cast<int>(t.size(4)) * (t.scalar_type() == kPackedFP4 ? 2 : 1);
+    const auto tile_n = static_cast<int>(t.size(3));
+    DG_HOST_ASSERT(tile_k == block_k and tile_n == load_block_n);
+    return make_tma_4d_desc(t,
+                            tile_k, tile_n, static_cast<int>(t.size(2)), static_cast<int>(t.size(0) * t.size(1)),
+                            block_k, load_block_n, 1, 1,
+                            t.stride(3), t.stride(2), t.stride(1),
+                            swizzle_mode);
+}
+
 static CUtensorMap make_tma_a_desc(const cute::UMMA::Major& major,
                                    const torch::Tensor& t,
                                    const int& shape_m, const int& shape_k,

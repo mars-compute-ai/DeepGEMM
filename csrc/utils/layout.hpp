@@ -160,8 +160,18 @@ static std::tuple<int, int> check_weights_layout_2d(const torch::Tensor& t) {
     return get_logical_shape<2>(t);
 }
 
-// Accepts localized or unlocalized weights; returns the logical `(B, N, K)`
+// Weights pre-tiled into `(B, N / 128, K / 128, 128, 128)` blocks, one contiguous block per TMA load
+static bool is_tiled_weights(const torch::Tensor& t) {
+    return t.dim() == 5;
+}
+
+// Accepts localized, unlocalized or tiled weights; returns the logical `(B, N, K)`
 static std::tuple<int, int, int> check_weights_layout_3d(const torch::Tensor& t) {
+    if (is_tiled_weights(t)) {
+        DG_HOST_ASSERT(t.is_contiguous());
+        const auto [num_batches, num_n_blocks, num_k_blocks, block_n, block_k] = get_logical_shape<5>(t);
+        return std::make_tuple(num_batches, num_n_blocks * block_n, num_k_blocks * block_k);
+    }
     if (is_localized(t)) {
         const auto [num_domains, num_batches, n_per_domain, k] = get_logical_shape<4>(t);
         return std::make_tuple(num_batches, num_domains * n_per_domain, k);

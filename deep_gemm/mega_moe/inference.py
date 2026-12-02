@@ -132,6 +132,30 @@ def transform_weights_for_mega_moe_inference(
     return l1_transformed, l2_transformed
 
 
+def tile_weights_for_mega_moe_inference(
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    block_n: int = 128, block_k: int = 128
+) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    """Store transformed FP4 routed weights as contiguous `(block_n, block_k)` blocks.
+
+    Takes the output of ``transform_weights_for_mega_moe_inference`` and returns
+    `(B, N / block_n, K / block_k, block_n, block_k)` weights (packed FP4, so the
+    last dimension holds ``block_k // 2`` bytes), which the kernel reads one
+    contiguous block per TMA load instead of ``block_n`` rows of ``block_k // 2``
+    bytes at the full row stride. Scale factors are unchanged.
+    """
+    def tile(w: torch.Tensor) -> torch.Tensor:
+        assert w.dtype == torch.int8 and w.dim() == 3 and w.is_contiguous(), 'Expect unlocalized packed FP4 weights'
+        num_groups, n, packed_k = w.shape
+        packed_block_k = block_k // 2
+        assert n % block_n == 0 and packed_k % packed_block_k == 0
+        blocks = w.view(num_groups, n // block_n, block_n, packed_k // packed_block_k, packed_block_k)
+        return blocks.permute(0, 1, 3, 2, 4).contiguous()
+
+    return (tile(l1_weights[0]), l1_weights[1]), (tile(l2_weights[0]), l2_weights[1])
+
+
 def fp8_fp4_mega_moe_inference(
     y: torch.Tensor,
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
