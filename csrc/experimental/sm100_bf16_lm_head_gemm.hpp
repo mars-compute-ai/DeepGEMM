@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include <torch/python.h>
 
 #include "../jit_kernels/heuristics/common.hpp"
@@ -16,6 +18,8 @@ namespace deep_gemm::experimental {
 // The weight is streamed once per M tile, so M stays in one swap-AB tile (UMMA N <= 256)
 // and each launch knob can be overridden through `DG_LM_HEAD_<KNOB>` while tuning.
 static constexpr int kLMHeadMaxM = 256;
+// Token counts up to `kLMHeadSmallM` run `kLMHeadSmallMStages` pipeline stages, others at most `kLMHeadMaxStages`
+static constexpr int kLMHeadSmallM = 112, kLMHeadSmallMStages = 7, kLMHeadMaxStages = 8;
 
 class SM100BF16LMHeadGemmRuntime final {
 public:
@@ -84,7 +88,10 @@ static GemmConfig get_lm_head_config(const GemmDesc& desc) {
         layout.cluster_n = cluster;
     config.storage_config = SM100ArchSpec::get_storage_config(desc, layout);
     config.pipeline_config = SM100ArchSpec::get_pipeline_config(desc, layout, config.storage_config);
-    if (const int num_stages = deep_jit::get_env<int>("DG_LM_HEAD_STAGES"); num_stages > 0) {
+    // NOTES: more than 8 stages stream the tiled weight slower, and up to 112 tokens 7 do best (measured on B300)
+    const int default_num_stages = desc.m <= kLMHeadSmallM ? kLMHeadSmallMStages :
+                                   std::min(config.pipeline_config.num_stages, kLMHeadMaxStages);
+    if (const int num_stages = deep_jit::get_env<int>("DG_LM_HEAD_STAGES", default_num_stages); num_stages > 0) {
         const int smem_per_stage = (config.storage_config.load_block_m + config.storage_config.load_block_n) *
                                    layout.block_k * static_cast<int>(sizeof(nv_bfloat16));
         auto& pipeline = config.pipeline_config;
