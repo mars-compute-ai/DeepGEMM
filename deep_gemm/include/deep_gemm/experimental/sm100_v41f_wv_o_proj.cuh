@@ -46,18 +46,43 @@ struct alignas(1024) SM100V41FWVOProjSharedStorage {
     }
 };
 
-template <uint32_t kNumMBlocks, uint32_t BLOCK_O, uint32_t kNumSMs>
-CUTLASS_GLOBAL void __launch_bounds__(256, 1) __cluster_dims__(2, 1, 1)
-v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* mid, uint32_t* mid_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_x,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_wv,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_x_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_wv_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_mid,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_o,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_mid_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_o_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_y) {
+// Decode variants selected by `DG_V41F_WV_O_PROJ_DECODE`, as bits of `kVariant`
+namespace v41f_wv_o_proj_variant {
+// The o_proj producer waits per k block on the readiness bit of the Wv tile it reads,
+// instead of on the whole row, so o_proj tiles start while the last Wv tiles finish
+static constexpr uint32_t kPerKBlockWait = 1;
+}
+
+// Global parameters, and the device body's references to them
+#define V41F_WV_O_PROJ_PARAMS \
+    uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* mid, uint32_t* mid_sf, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_x, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_wv, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_x_sf, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_wv_sf, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_mid, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_o, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_mid_sf, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_o_sf, \
+    const __grid_constant__ cute::TmaDescriptor tensor_map_y
+#define V41F_WV_O_PROJ_IMPL_PARAMS \
+    uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* mid, uint32_t* mid_sf, \
+    const cute::TmaDescriptor& tensor_map_x, \
+    const cute::TmaDescriptor& tensor_map_wv, \
+    const cute::TmaDescriptor& tensor_map_x_sf, \
+    const cute::TmaDescriptor& tensor_map_wv_sf, \
+    const cute::TmaDescriptor& tensor_map_mid, \
+    const cute::TmaDescriptor& tensor_map_o, \
+    const cute::TmaDescriptor& tensor_map_mid_sf, \
+    const cute::TmaDescriptor& tensor_map_o_sf, \
+    const cute::TmaDescriptor& tensor_map_y
+#define V41F_WV_O_PROJ_ARGS \
+    shape_m, ready, mid, mid_sf, tensor_map_x, tensor_map_wv, tensor_map_x_sf, tensor_map_wv_sf, \
+    tensor_map_mid, tensor_map_o, tensor_map_mid_sf, tensor_map_o_sf, tensor_map_y
+
+template <uint32_t kNumMBlocks, uint32_t BLOCK_O, uint32_t kNumSMs, uint32_t kVariant>
+CUTLASS_DEVICE void
+v41f_wv_o_proj_impl(V41F_WV_O_PROJ_IMPL_PARAMS) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Allocator = cute::TMEM::Allocator2Sm;
     using FP8 = cutlass::float_e4m3_t;
@@ -149,7 +174,10 @@ v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* 
             const uint32_t m_idx = m_block_idx * BLOCK_M;
             const uint32_t group_idx = kIsWV ? n_block_idx / (kOutputRank / BLOCK_WV) : 0;
 
-            if constexpr (not kIsWV) {
+            constexpr bool kWaitPerKBlock = not kIsWV and (kVariant & v41f_wv_o_proj_variant::kPerKBlockWait);
+            // Nothing of this launch seen yet: every bit still differs from the expected value
+            uint64_t ready_seen = ~expected_mask;
+            if constexpr (not kIsWV and not kWaitPerKBlock) {
                 comm::wait_until([&]() {
                     const auto diff = ptx::ld_acq_gpu(ready + m_block_idx) ^ expected_mask;
                     return (kSplitWait ? (diff & 0xffffffffull) : diff) == 0;
@@ -161,7 +189,19 @@ v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* 
 
             for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; advance_pipeline(k_block_idx)) {
                 smem.empty_barriers[stage_idx].wait(phase ^ 1);
-                if constexpr (kSplitWait) {
+                if constexpr (kWaitPerKBlock) {
+                    // K block `k` of o_proj reads the mid columns and scales of Wv tile `k`;
+                    // poll again only when the last value seen lacks that tile
+                    if (((ready_seen ^ expected_mask) >> k_block_idx) & 1) {
+                        comm::wait_until([&]() {
+                            ready_seen = ptx::ld_acq_gpu(ready + m_block_idx);
+                            return (((ready_seen ^ expected_mask) >> k_block_idx) & 1) == 0;
+                        }, [&]() {
+                            printf("o_proj row dependency timeout: row=%u, col=%u, k=%u\n", m_block_idx, n_block_idx, k_block_idx);
+                        });
+                        ptx::fence_async_global();
+                    }
+                } else if constexpr (kSplitWait) {
                     if (k_block_idx == kNumKBlocks / 2) {
                         comm::wait_until([&]() { return ptx::ld_acq_gpu(ready + m_block_idx) == expected_mask; }, [&]() {
                             printf("o_proj row dependency timeout: row=%u, col=%u\n", m_block_idx, n_block_idx);
@@ -345,6 +385,22 @@ v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* 
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_100");
 #endif
 }
+
+template <uint32_t kNumMBlocks, uint32_t BLOCK_O, uint32_t kNumSMs>
+CUTLASS_GLOBAL void __launch_bounds__(256, 1) __cluster_dims__(2, 1, 1)
+v41f_wv_o_proj_kernel(V41F_WV_O_PROJ_PARAMS) {
+    v41f_wv_o_proj_impl<kNumMBlocks, BLOCK_O, kNumSMs, 0>(V41F_WV_O_PROJ_ARGS);
+}
+
+template <uint32_t kNumMBlocks, uint32_t BLOCK_O, uint32_t kNumSMs, uint32_t kVariant>
+CUTLASS_GLOBAL void __launch_bounds__(256, 1) __cluster_dims__(2, 1, 1)
+v41f_wv_o_proj_kernel__decode(V41F_WV_O_PROJ_PARAMS) {
+    v41f_wv_o_proj_impl<kNumMBlocks, BLOCK_O, kNumSMs, kVariant>(V41F_WV_O_PROJ_ARGS);
+}
+
+#undef V41F_WV_O_PROJ_PARAMS
+#undef V41F_WV_O_PROJ_IMPL_PARAMS
+#undef V41F_WV_O_PROJ_ARGS
 
 } // namespace deep_gemm::experimental
 

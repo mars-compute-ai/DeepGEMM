@@ -27,6 +27,15 @@ static const torch::Tensor& get_v41f_wv_o_proj_ready(const torch::TensorOptions&
     return ready;
 }
 
+// Decode variant bits (see `v41f_wv_o_proj_variant` in the kernel) for `DG_V41F_WV_O_PROJ_DECODE`:
+// 0 keeps the stock kernel, 1 takes the default set, larger values are the bits themselves.
+static constexpr int kV41FWVOProjDefaultVariant = 1;
+
+static int get_v41f_wv_o_proj_variant(const int& m) {
+    const int value = deep_jit::get_env<int>("DG_V41F_WV_O_PROJ_DECODE");
+    return value == 1 ? kV41FWVOProjDefaultVariant : value;
+}
+
 // V41F grouped Wv projection -> per-32 FP8 quantization -> output projection.
 // FP8 pairs use packed UE8M0 scales; Wv weights are already permuted.
 // Warm up each 256-token M bucket on its stream before CUDA Graph capture.
@@ -93,7 +102,9 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
                                                    align(block_o, 128), 32, 1, 0);
     const auto tensor_map_y = make_tma_cd_desc(y, m, kHidden, BLOCK_M, kSwizzleCDMode / 2, kHidden, 1, kSwizzleCDMode);
 
-    const auto kernel = jit->compile("sm100_v41f_wv_o_proj", std::format(R"(
+    // `DG_V41F_WV_O_PROJ_DECODE` picks the decode variant: the bits of `kVariant`, or its default set when 1
+    const int variant = get_v41f_wv_o_proj_variant(m);
+    const auto kernel = variant == 0 ? jit->compile("sm100_v41f_wv_o_proj", std::format(R"(
 #include <deep_gemm/experimental/sm100_v41f_wv_o_proj.cuh>
 
 using namespace deep_gemm::experimental;
@@ -101,7 +112,15 @@ using namespace deep_gemm::experimental;
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}, {}>);
 }}
-)", num_m_blocks, block_o, num_sms));
+)", num_m_blocks, block_o, num_sms)) : jit->compile("sm100_v41f_wv_o_proj_decode", std::format(R"(
+#include <deep_gemm/experimental/sm100_v41f_wv_o_proj.cuh>
+
+using namespace deep_gemm::experimental;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel__decode<{}, {}, {}, {}>);
+}}
+)", num_m_blocks, block_o, num_sms, variant));
 
     jit->launch(kernel, {
         .num_smem_bytes = kNumSmemBytes,
