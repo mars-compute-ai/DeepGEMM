@@ -43,11 +43,15 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const auto shared_intermediate_hidden = intermediate_hidden * num_shared_experts;
 
     // Heuristics
+    // A direct pull copies each dispatched token through registers, so its shared memory goes to the stages
+    const auto [num_token_pull_bytes, num_token_pull_tokens] = mega_moe::get_pull_config(hidden);
+    const bool is_direct_pull = deep_jit::get_env<int>("DG_MEGA_MOE_DIRECT_PULL", 0) != 0 and
+                                num_token_pull_bytes == hidden and num_token_pull_tokens == 1 and hidden % 512 == 0;
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
-        MmaKind::MXFP8FP4);
+        MmaKind::MXFP8FP4, is_direct_pull);
 
     // Make tensormap
     constexpr int kGranK = 32;
@@ -207,7 +211,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {},
         {}, {},
-        {}
+        {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -228,7 +232,8 @@ static void __instantiate_kernel() {{
         rms_weights.has_value(),
         to_string(l1_weights.scalar_type()),
         y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16",
-        is_tiled_weights));
+        is_tiled_weights,
+        is_direct_pull));
 
     // Launch
     jit->launch(

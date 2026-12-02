@@ -38,6 +38,7 @@ template <
     bool kFastMath, bool kWithRMSNorm,
     typename weight_dtype_t, typename output_dtype_t,
     bool kIsTiledWeights,
+    bool kIsDirectPull,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
@@ -201,7 +202,8 @@ sm100_fp8_fp4_mega_moe_inference_impl(
 
     struct SharedStorage {
         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
-        alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumPullTokens][kNumBytesPerPull];
+        // A direct pull goes through registers and keeps a 16 B stub per warp (the host sizes it the same way)
+        alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumPullTokens][kIsDirectPull ? 16 : kNumBytesPerPull];
         union {
             struct {
                 alignas(kSharedMemoryAlignment) cutlass::float_e4m3_t data[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N];
@@ -442,6 +444,9 @@ sm100_fp8_fp4_mega_moe_inference_impl(
         DG_STATIC_ASSERT(kNumChunks * kNumBytesPerPull == kHidden, "kNumBytesPerPull must divide hidden");
         DG_STATIC_ASSERT(kNumSFUint32 > 0 and kHidden % 128 == 0, "Invalid SF");
         DG_STATIC_ASSERT(kNumChunks == 1 or kNumPullTokens == 1, "A multi-token batch requires one chunk");
+        DG_STATIC_ASSERT(not kIsDirectPull or (kNumChunks == 1 and kNumPullTokens == 1 and kHidden % (32 * sizeof(uint4)) == 0),
+                         "A direct pull copies one whole token per warp");
+        constexpr uint32_t kNumDirectPullUint4PerLane = kHidden / (32 * sizeof(uint4));
 
         // One batched lane owns one token: remote rank, saved source index, pool token and M-block tail flag
         uint32_t stored_rank_idx = 0, stored_pool_token_idx = 0;
@@ -487,7 +492,15 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 ptx::tma_store_wait<0>();
             };
 
-            if constexpr (kNumPullTokens == 1) {
+            // A direct pull loads the token into registers now and stores it after the SF work, so one NVLink
+            // round trip replaces the TMA load, its wait and the TMA store from shared memory
+            uint4 direct_pull_values[kIsDirectPull ? kNumDirectPullUint4PerLane : 1];
+            if constexpr (kIsDirectPull) {
+                const auto src_ptr = static_cast<const uint4*>(src_base_ptr);
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumDirectPullUint4PerLane; ++ i)
+                    direct_pull_values[i] = __ldcg(src_ptr + i * 32 + lane_idx);
+            } else if constexpr (kNumPullTokens == 1) {
                 if (cute::elect_one_sync()) {
                     #pragma unroll
                     for (uint32_t chunk_idx = 0; chunk_idx < kNumChunks; ++ chunk_idx) {
@@ -543,7 +556,20 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             __syncwarp();
 
             // Keep single-token metadata and its last store in the same elected block.
-            if constexpr (kNumPullTokens == 1) {
+            if constexpr (kIsDirectPull) {
+                const auto dst_ptr = static_cast<uint4*>(
+                    buffer.l1_token_buffer.get_data_buffer(stored_pool_token_idx % kNumRingTokens).get_base_ptr());
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumDirectPullUint4PerLane; ++ i)
+                    dst_ptr[i * 32 + lane_idx] = direct_pull_values[i];
+                if (cute::elect_one_sync()) {
+                    *buffer.l1_topk_weights_buffer.get_data_buffer(stored_pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
+                    *workspace.get_token_src_metadata_ptr(stored_pool_token_idx) =
+                        layout::inference::TokenSrcMetadata(stored_rank_idx, src_token_idx, src_topk_idx);
+                }
+                // The warp barrier orders every lane's stores before the release below
+                __syncwarp();
+            } else if constexpr (kNumPullTokens == 1) {
                 if (cute::elect_one_sync()) {
                     *buffer.l1_topk_weights_buffer.get_data_buffer(stored_pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
                     *workspace.get_token_src_metadata_ptr(stored_pool_token_idx) =
@@ -582,7 +608,8 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                     stored_is_last_token_in_block ? BLOCK_M - (stored_pool_token_idx % BLOCK_M) : 1u);
             }
             __syncwarp();
-            pull_mbarrier_phase ^= kNumChunks & 1u;
+            if constexpr (not kIsDirectPull)
+                pull_mbarrier_phase ^= kNumChunks & 1u;
             num_pull_tokens = 0;
         };
 

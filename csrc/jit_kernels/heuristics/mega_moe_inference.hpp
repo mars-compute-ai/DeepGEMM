@@ -200,7 +200,8 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int& hidden, const int& intermediate_hidden,
     const int& num_ring_tokens,
     const int& num_sf_ring_tokens,
-    const MmaKind& mma_kind) {
+    const MmaKind& mma_kind,
+    const bool& is_direct_pull = false) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
@@ -228,7 +229,7 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(
         SM100ArchSpec::smem_capacity,
         num_experts, hidden,
-        block_m, block_n, block_k, num_bytes_per_pull, num_pull_tokens, store_block_m,
+        block_m, block_n, block_k, is_direct_pull ? 16 : num_bytes_per_pull, num_pull_tokens, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind);
