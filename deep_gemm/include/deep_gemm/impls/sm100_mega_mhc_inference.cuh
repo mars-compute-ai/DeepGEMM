@@ -26,19 +26,20 @@ using namespace layout::mega_mhc;
 
 // Persistent mHC with static grid-stride roles and TMA-native layouts.
 // Norm receives one arrival only after X1 stores and statistics are committed.
+// `kDecode` selects the variant tuned for decode token counts (`sm100_mega_mhc_impl__decode`).
 template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
-          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M, uint32_t kNormPartitions>
-CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
-sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_x,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_fn,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_post_mix,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_comb_res_mix,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_prev_mix,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_new_residual,
-                    const __grid_constant__ cute::TmaDescriptor tensor_map_y_bf16,
-                    const __grid_constant__ MixArgs mix_args,
-                    const __grid_constant__ NormArgs norm_args,
+          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M, uint32_t kNormPartitions, bool kDecode>
+CUTLASS_DEVICE void
+sm100_mega_mhc_body(const cute::TmaDescriptor& tensor_map_residual,
+                    const cute::TmaDescriptor& tensor_map_x,
+                    const cute::TmaDescriptor& tensor_map_fn,
+                    const cute::TmaDescriptor& tensor_map_post_mix,
+                    const cute::TmaDescriptor& tensor_map_comb_res_mix,
+                    const cute::TmaDescriptor& tensor_map_prev_mix,
+                    const cute::TmaDescriptor& tensor_map_new_residual,
+                    const cute::TmaDescriptor& tensor_map_y_bf16,
+                    const MixArgs& mix_args,
+                    const NormArgs& norm_args,
                     void* gmem_scratch,
                     uint32_t* gmem_split_barriers) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
@@ -77,13 +78,15 @@ sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_resid
 
     // Register reconfigurations
     constexpr uint32_t kNumControlRegisters = 32;
-    constexpr uint32_t kNumPostRegisters = 136;
+    constexpr uint32_t kNumPostRegisters = kDecode ? 128 : 136;
     constexpr uint32_t kNumLightweightRegisters = 40;
     constexpr uint32_t kNumNormRegisters = 96;
+    // Decode gives WG4 Mix room to keep every split partial load in flight.
+    constexpr uint32_t kNumMixRegisters = kDecode ? 56 : kNumLightweightRegisters;
 
-    // WG3 epilogue and WG4 Mix use the same lightweight allocation.
+    // WG3 epilogue uses the lightweight allocation.
     constexpr uint32_t kRegisterBudget = kNumControlRegisters + kNumPostRegisters * kNumPostWGs +
-                                         2 * kNumLightweightRegisters + kNumNormRegisters;
+                                         kNumLightweightRegisters + kNumMixRegisters + kNumNormRegisters;
     DG_STATIC_ASSERT(kRegisterBudget * 128 <= 64512, "Register reconfiguration exceeds the SM budget");
     DG_STATIC_ASSERT(kRegisterBudget <= 80 * kNumWGsPerCTA, "Register reconfiguration exceeds the CTA entry pool");
 
@@ -635,7 +638,7 @@ sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_resid
         }
     } else if (warp_idx < kNormWGIdx * kNumWarpsPerWG) {
         // WG4: four Mix workers, one per warp, one group of four tokens per CTA
-        cutlass::arch::warpgroup_reg_dealloc<kNumLightweightRegisters>();
+        cutlass::arch::warpgroup_reg_dealloc<kNumMixRegisters>();
         const uint32_t warp_idx_in_mix_wg = warp_idx - kMixWGIdx * kNumWarpsPerWG;
         for (uint32_t token_idx = blockIdx.x * kNumWarpsPerWG + warp_idx_in_mix_wg;
              token_idx < norm_args.num_tokens; token_idx += kNumSMs * kNumWarpsPerWG) {
@@ -660,6 +663,48 @@ sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_resid
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_100f");
 #endif
+}
+
+template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
+          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M, uint32_t kNormPartitions>
+CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
+sm100_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_x,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_fn,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_post_mix,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_comb_res_mix,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_prev_mix,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_new_residual,
+                    const __grid_constant__ cute::TmaDescriptor tensor_map_y_bf16,
+                    const __grid_constant__ MixArgs mix_args,
+                    const __grid_constant__ NormArgs norm_args,
+                    void* gmem_scratch,
+                    uint32_t* gmem_split_barriers) {
+    sm100_mega_mhc_body<kHidden, kNumSplits, kNumSMs, kStoreBF16, kStoreFP8, SF_BLOCK_M, kNormPartitions, false>(
+        tensor_map_residual, tensor_map_x, tensor_map_fn, tensor_map_post_mix, tensor_map_comb_res_mix,
+        tensor_map_prev_mix, tensor_map_new_residual, tensor_map_y_bf16, mix_args, norm_args,
+        gmem_scratch, gmem_split_barriers);
+}
+
+template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
+          bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M, uint32_t kNormPartitions>
+CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
+sm100_mega_mhc_impl__decode(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_x,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_fn,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_post_mix,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_comb_res_mix,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_prev_mix,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_new_residual,
+                            const __grid_constant__ cute::TmaDescriptor tensor_map_y_bf16,
+                            const __grid_constant__ MixArgs mix_args,
+                            const __grid_constant__ NormArgs norm_args,
+                            void* gmem_scratch,
+                            uint32_t* gmem_split_barriers) {
+    sm100_mega_mhc_body<kHidden, kNumSplits, kNumSMs, kStoreBF16, kStoreFP8, SF_BLOCK_M, kNormPartitions, true>(
+        tensor_map_residual, tensor_map_x, tensor_map_fn, tensor_map_post_mix, tensor_map_comb_res_mix,
+        tensor_map_prev_mix, tensor_map_new_residual, tensor_map_y_bf16, mix_args, norm_args,
+        gmem_scratch, gmem_split_barriers);
 }
 
 } // namespace deep_gemm::mega_mhc_inference
