@@ -17,7 +17,20 @@
 #include <deep_gemm/ptx/math.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 
+// Tiled routed weights: bulk-prefetch into L2 the tile this many K blocks ahead of the one being loaded (0 disables)
+// NOTES: prefetches change no data, only when bytes arrive; distances of 3 to 6 measured best, 10 and more are slower
+#ifndef DG_MEGA_MOE_L2_PREFETCH_K_BLOCKS
+#define DG_MEGA_MOE_L2_PREFETCH_K_BLOCKS 4
+#endif
+
 namespace deep_gemm {
+
+// Non-tensor bulk L2 prefetch of a contiguous byte range
+// NOTES: a tensor prefetch through the unpacked-FP4 weight map costs HBM bandwidth instead of saving it (measured), so we
+// prefetch the raw contiguous tile; the tensor map's first 8 bytes hold its global base address (checked on sm_103)
+CUTLASS_DEVICE void mega_moe_l2_prefetch_bulk(const uint64_t& addr, const uint32_t& num_bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(addr), "r"(num_bytes) : "memory");
+}
 
 template <
     uint32_t kNumMaxTokensPerRank,
@@ -952,7 +965,28 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
             const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.is_shared() ? 0 : task_info.local_expert_idx;
 
+            // Pull routed weights into L2 a few tiles ahead of the shared memory pipeline, so more HBM reads are in
+            // flight per SM than the stages alone allow
+            // Tiled weights hold each `(expert, n_block)` row of `num_k_blocks` `BLOCK_N x BLOCK_K` tiles contiguously
+            constexpr uint32_t kNumL2PrefetchKBlocks = kIsTiledWeights and not kIsWeightFP8 ? DG_MEGA_MOE_L2_PREFETCH_K_BLOCKS : 0;
+            constexpr uint32_t kNumTileBytes = BLOCK_N * BLOCK_K / 2;
+            const bool is_l2_prefetch = kNumL2PrefetchKBlocks > 0 and not task_info.is_shared();
+            const auto tile_row_addr = *reinterpret_cast<const uint64_t*>(tensor_map_b_ptr) +
+                static_cast<uint64_t>(expert_idx * (shape_n / BLOCK_N) + n_block_idx) * num_k_blocks * kNumTileBytes;
+            const auto l2_prefetch = [&](const uint32_t& k_block_idx) {
+                if (cute::elect_one_sync())
+                    mega_moe_l2_prefetch_bulk(tile_row_addr + static_cast<uint64_t>(k_block_idx) * kNumTileBytes, kNumTileBytes);
+                __syncwarp();
+            };
+            if (is_l2_prefetch) {
+                for (uint32_t i = 0; i < cute::min(kNumL2PrefetchKBlocks, num_k_blocks); ++ i)
+                    l2_prefetch(i);
+            }
+
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                if (is_l2_prefetch and k_block_idx + kNumL2PrefetchKBlocks < num_k_blocks)
+                    l2_prefetch(k_block_idx + kNumL2PrefetchKBlocks);
+
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 

@@ -12,6 +12,11 @@
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 
+// Run shared expert L2 tasks while the routed token counts have not arrived (they do not depend on dispatch)
+#ifndef DG_MEGA_MOE_SHARED_L2_FILL
+#define DG_MEGA_MOE_SHARED_L2_FILL 1
+#endif
+
 namespace deep_gemm::mega_moe::inference {
 
 // Get minimal L1 warmup waves to ensure no L1 -> L2 deadlock
@@ -300,6 +305,18 @@ struct MegaMoEScheduler {
         return __reduce_add_sync(0xffffffff, num_blocks);
     }
 
+    // Non-blocking: whether every source rank's count of every local expert has arrived
+    CUTLASS_DEVICE bool is_expert_recv_count_ready() const {
+        bool ready = true;
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumExpertsPerLane; ++ i) {
+            const auto expert_idx = i * 32 + ptx::get_lane_idx();
+            if (expert_idx < kNumExpertsPerRank)
+                ready &= static_cast<uint32_t>(ptx::ld_acq_sys(workspace.get_expert_recv_count_sum_ptr(expert_idx)) >> 32) == kNumRanks;
+        }
+        return __all_sync(0xffffffff, ready);
+    }
+
     CUTLASS_DEVICE void fetch_expert_recv_count() {
         num_total_m_blocks = 0;
         // NOTES: each lane caches experts at indices (i * 32 + lane_idx)
@@ -474,9 +491,24 @@ struct MegaMoEScheduler {
             // Shared expert L1 tasks do not depend on dispatch.
             shared_mainloop<BlockPhase::SharedLinear1, SHARED_L1_SHAPE_N, SHARED_L1_SHAPE_K>(
                 num_tokens, lane_idx, workspace.get_shared_l1_task_count_ptr());
-            if (is_shared_l2_early)
+            if (is_shared_l2_early) {
                 shared_mainloop<BlockPhase::SharedLinear2, SHARED_L2_SHAPE_N, SHARED_L2_SHAPE_K>(
                     num_tokens, lane_idx, workspace.get_shared_l2_task_count_ptr());
+            } else if (DG_MEGA_MOE_SHARED_L2_FILL) {
+                // Take shared L2 tasks only until the counts arrive; the rest run at the tail as before
+                constexpr uint32_t kNumSharedL2NClusters = SHARED_L2_SHAPE_N / BLOCK_N / 2;
+                const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
+                uint32_t m_block_idx, n_cluster_idx;
+                while (not is_expert_recv_count_ready()) {
+                    task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+                    if (not get_next_task_idx<kNumSharedL2NClusters>(workspace.get_shared_l2_task_count_ptr(), num_m_blocks, m_block_idx, n_cluster_idx))
+                        break;
+                    const uint32_t valid_m = cute::min(num_tokens - m_block_idx * BLOCK_M, BLOCK_M);
+                    const uint32_t shape_n = SHARED_L2_SHAPE_N, shape_k = SHARED_L2_SHAPE_K;
+                    publish_task(task_info_t(BlockPhase::SharedLinear2, 0, m_block_idx, n_cluster_idx, m_block_idx, valid_m,
+                                             shape_n, shape_k), lane_idx);
+                }
+            }
         }
 
         // Wait dispatch's results
