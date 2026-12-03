@@ -27,7 +27,7 @@ namespace deep_gemm {
 
 // Non-tensor bulk L2 prefetch of a contiguous byte range
 // NOTES: a tensor prefetch through the unpacked-FP4 weight map costs HBM bandwidth instead of saving it (measured), so we
-// prefetch the raw contiguous tile; the tensor map's first 8 bytes hold its global base address (checked on sm_103)
+// prefetch the raw contiguous tile, addressed from the routed weights' base pointers (kernel arguments)
 CUTLASS_DEVICE void mega_moe_l2_prefetch_bulk(const uint64_t& addr, const uint32_t& num_bytes) {
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(addr), "r"(num_bytes) : "memory");
 }
@@ -97,6 +97,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     const __grid_constant__ cute::TmaDescriptor tensor_map_shared_l2_weights_sf,
     const __grid_constant__ layout::inference::MegaMoEPartialActMaps partial_act_maps,
     const uint8_t* sm_locality_domains,
+    const uint8_t* l1_weights_ptr, const uint8_t* l2_weights_ptr,
     const output_dtype_t* rms_weights,
     const float rms_eps
 ) {
@@ -970,8 +971,11 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             // Tiled weights hold each `(expert, n_block)` row of `num_k_blocks` `BLOCK_N x BLOCK_K` tiles contiguously
             constexpr uint32_t kNumL2PrefetchKBlocks = kIsTiledWeights and not kIsWeightFP8 ? DG_MEGA_MOE_L2_PREFETCH_K_BLOCKS : 0;
             constexpr uint32_t kNumTileBytes = BLOCK_N * BLOCK_K / 2;
-            const bool is_l2_prefetch = kNumL2PrefetchKBlocks > 0 and not task_info.is_shared();
-            const auto tile_row_addr = *reinterpret_cast<const uint64_t*>(tensor_map_b_ptr) +
+            // The host passes the routed weights' base pointers only for tiled weights (else nullptr: no prefetch)
+            const uint8_t* weights_ptr = task_info.block_phase == mega_moe::inference::BlockPhase::Linear1 ? l1_weights_ptr :
+                                         task_info.block_phase == mega_moe::inference::BlockPhase::Linear2 ? l2_weights_ptr : nullptr;
+            const bool is_l2_prefetch = kNumL2PrefetchKBlocks > 0 and not task_info.is_shared() and weights_ptr != nullptr;
+            const auto tile_row_addr = reinterpret_cast<uint64_t>(weights_ptr) +
                 static_cast<uint64_t>(expert_idx * (shape_n / BLOCK_N) + n_block_idx) * num_k_blocks * kNumTileBytes;
             const auto l2_prefetch = [&](const uint32_t& k_block_idx) {
                 if (cute::elect_one_sync())
