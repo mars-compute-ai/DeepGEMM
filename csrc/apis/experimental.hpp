@@ -5,6 +5,7 @@
 #include "../experimental/sm100_bf16_gemm_nt_with_add_norm_n1024_k2816.hpp"
 #include "../experimental/sm100_bf16_gemm_nt_with_bias_add_norm_n1024_k1024.hpp"
 #include "../experimental/sm100_bf16_gemm_nt_with_swiglu_n5632_k1024.hpp"
+#include "../experimental/sm100_bf16_lm_head_gemm.hpp"
 #include "../experimental/sm100_bf16_newton_schulz.hpp"
 #include "../experimental/sm100_fp8_gemm_nt_segmented_k256.hpp"
 
@@ -33,6 +34,11 @@ static void register_apis(pybind11::module_& m) {
     submodule.def("bf16_gemm_nt_with_bias_add_norm_n1024_k1024", &bf16_gemm_nt_with_bias_add_norm_n1024_k1024,
                   pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("bias"), pybind11::arg("gamma"),
                   pybind11::arg("residual"), pybind11::arg("d"));
+
+    // torch: d = a.float() @ b.float().T, for the decode LM head (M <= 256, fp32 logits);
+    // `tiled_b` takes b as contiguous 128 x 64 blocks (see `lm_head_gemm_nt`)
+    submodule.def("lm_head_gemm_nt", &lm_head_gemm_nt,
+                  pybind11::arg("a"), pybind11::arg("b"), pybind11::arg("d"), pybind11::arg("tiled_b") = false);
 
     submodule.def("batched_bf16_newton_schulz", &batched_bf16_newton_schulz,
                   pybind11::arg("x"), pybind11::arg("out"),
