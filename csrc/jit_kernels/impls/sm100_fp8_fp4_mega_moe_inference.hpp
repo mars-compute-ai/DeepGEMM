@@ -77,6 +77,9 @@ static void sm100_fp8_fp4_mega_moe_inference(
     // Tiled routed weights are read one contiguous block per TMA load
     const bool is_tiled_weights = l1_weights.dim() == 5;
     DG_HOST_ASSERT(is_tiled_weights == (l2_weights.dim() == 5));
+    // The kernel's L2 prefetch addresses tiled weights from their base pointers: each (expert, n block) row of
+    // BLOCK_N x BLOCK_K tiles must be contiguous, in expert-major order
+    DG_HOST_ASSERT(not is_tiled_weights or (l1_weights.is_contiguous() and l2_weights.is_contiguous()));
     const auto make_routed_weights_desc = [&](const torch::Tensor& t) {
         return is_tiled_weights ?
             make_tma_tiled_weights_desc(t, config.block_k, config.load_block_n, config.swizzle_weights_mode) :
@@ -274,6 +277,8 @@ static void __instantiate_kernel() {{
         tensor_map_shared_l2_weights_sf,
         partial_act_maps,
         sm_locality_domains.data_ptr<uint8_t>(),
+        is_tiled_weights ? static_cast<const uint8_t*>(l1_weights.data_ptr()) : nullptr,
+        is_tiled_weights ? static_cast<const uint8_t*>(l2_weights.data_ptr()) : nullptr,
         rms_weights.has_value() ? rms_weights->data_ptr() : nullptr,
         rms_eps);
 }
