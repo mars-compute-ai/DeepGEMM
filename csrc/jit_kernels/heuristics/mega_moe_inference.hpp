@@ -101,7 +101,13 @@ static std::tuple<int, int, int, int, int> get_block_config_for_mega_moe_inferen
     // Every M block costs roughly 128 extra rows (its tasks reload the weight tiles), so use the fewest blocks
     // per expert and the smallest tile covering them: one block up to 192 rows, then blocks of up to 240 rows.
     // A single 240-row block per expert only pays off with many local experts (about 14 or more blocks per rank).
-    int block_m = num_expected_tokens <= 10 ? 16 : 32;
+    // 32-row blocks from 4 expected tokens per expert (it was 10): a hot expert past 16 tokens otherwise takes a second
+    // block whose tasks stream its weights again, which with real routing skew costs more than the larger tile. EP6,
+    // 390 experts, skewed routing, per layer: 64-112 tokens per rank 16 rows 190-227 us vs 32 rows 184-202 us; below
+    // about 40 tokens per rank (8-32) 16 rows stay 1-5 us faster. Outputs are bitwise equal either way.
+    // DG_MEGA_MOE_BLOCK_M32_TOKENS overrides the threshold (expected tokens per expert up to which 16 rows are used).
+    const int num_block_m32_tokens = deep_jit::get_env<int>("DG_MEGA_MOE_BLOCK_M32_TOKENS", 4);
+    int block_m = num_expected_tokens <= num_block_m32_tokens ? 16 : 32;
     if (num_expected_tokens > 24) {
         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
         if (num_blocks == 1 and num_covered_tokens > 192 and num_experts / num_ranks < 14)
